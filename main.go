@@ -4,7 +4,13 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 )
+
+func handleParser(request string)[]string {
+	data:= strings.Split(request, "\r\n")
+	return data
+}
 
 func handleConnection(conn net.Conn){
 	buf:=make([]byte,1024)
@@ -15,9 +21,27 @@ func handleConnection(conn net.Conn){
 			fmt.Println("redis-cli error:",err.Error())
 			break
 		}
-		fmt.Println("recieved: ", string(buf[:n]))
-		conn.Write([]byte("+PONG\r\n"))
-	}
+		msg:= string(buf[:n])
+			fmt.Printf("received: %q\n", msg)
+
+			parsestring := handleParser(msg)
+			if len(parsestring) < 3 {
+            continue
+        	}
+
+			data:= strings.ToUpper(parsestring[2])
+
+			switch data {
+			case "ECHO":
+    			if len(parsestring) > 4 && parsestring[4] != "" {
+        			response := fmt.Sprintf("$%d\r\n%s\r\n", len(parsestring[4]), parsestring[4])
+        			conn.Write([]byte(response))
+				}
+			case "PING":
+				conn.Write([]byte("+PONG\r\n"))
+			}
+			
+		}
 }
 
 func main(){
