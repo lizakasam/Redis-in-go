@@ -25,6 +25,7 @@ func handleExpiry(request string, expiry int)int{
 }
 
 var db= make(map[string]string)
+var list= make(map[string][]string)
 
 func handleConnection(conn net.Conn){
 	buf:=make([]byte,1024)
@@ -78,6 +79,17 @@ func handleConnection(conn net.Conn){
 						conn.Write([]byte("$-1\r\n"))
 					}
 				}
+			case "RPUSH":
+				if len(parsestring)>6{
+					key:=parsestring[4]
+					for i:=6; i<len(parsestring)-1;i+=2{
+						list[key]=append(list[key],parsestring[i])
+					}
+					s:=len(list[key])
+					res:= fmt.Sprintf(":%d\r\n",s)
+					conn.Write([]byte(res))
+				}
+
 			}
 			
 		}
