@@ -4,13 +4,27 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 )
 
 func handleParser(request string)[]string {
 	data:= strings.Split(request, "\r\n")
 	return data
 }
+func handleExpiry(request string, expiry int)int{
+	request=strings.ToUpper(request)
+	switch request{
+	case "EX":
+		return int(time.Duration(expiry)*time.Second)
+	case "PX":
+		return int(time.Duration(expiry)*time.Millisecond)
+	}
+	return 0;
+}
+
+var db= make(map[string]string)
 
 func handleConnection(conn net.Conn){
 	buf:=make([]byte,1024)
@@ -39,6 +53,31 @@ func handleConnection(conn net.Conn){
 				}
 			case "PING":
 				conn.Write([]byte("+PONG\r\n"))
+			case "SET":
+				if len(parsestring)>6{
+					db[parsestring[4]]=parsestring[6]
+				if len(parsestring)>10{
+					go func() {
+					expiry,err:= strconv.Atoi(parsestring[10])
+					if err == nil && expiry > 0 {
+                	expirytime:= handleExpiry(parsestring[8], expiry)
+					time.Sleep(time.Duration(expirytime))
+					delete(db,parsestring[4])
+            		}
+				    }()
+				}
+				_, err=conn.Write([]byte("+OK\r\n"))
+				}
+			case "GET":
+				if len(parsestring)> 4 {
+					_, exists := db[parsestring[4]]
+					if exists{
+        			response := fmt.Sprintf("$%d\r\n%s\r\n", len(db[parsestring[4]]), db[parsestring[4]])
+        			conn.Write([]byte(response))
+					}else{
+						conn.Write([]byte("$-1\r\n"))
+					}
+				}
 			}
 			
 		}
