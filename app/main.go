@@ -89,9 +89,76 @@ func handleConnection(conn net.Conn){
 					res:= fmt.Sprintf(":%d\r\n",s)
 					conn.Write([]byte(res))
 				}
+			case "LRANGE":
+				if len(parsestring) > 8{
+					key:=parsestring[4]
+					start,_:= strconv.Atoi(parsestring[6])
+					stop,_ := strconv.Atoi(parsestring[8])
 
+					arr:=list[key]
+					
+					if start<0{
+						start= len(arr)+start
+					}
+					if stop<0{
+						stop=len(arr)+stop
+					}
+					if start <0{
+						start=0
+					}
+					if start>= len(arr) || start>stop  {
+						conn.Write([]byte("*0\r\n"))
+						break
+					}
+
+					if stop>=len(arr){
+						stop=len(arr)-1
+					}
+					res:=fmt.Sprintf("*%d\r\n",stop-start+1)
+					
+					for i:=start; i<=stop;i++{
+						res+=fmt.Sprintf("$%d\r\n%s\r\n",len(arr[i]),arr[i])
+					}
+					conn.Write([]byte(res))
+				}
+			case "LPUSH":
+				if len(parsestring)>6{
+					key:=parsestring[4]
+					for i:=6; i<len(parsestring);i+=2{
+						list[key]=append([]string{parsestring[i]},list[key]...)
+					}
+					s:=len(list[key])
+					res:= fmt.Sprintf(":%d\r\n",s)
+					conn.Write([]byte(res))
+				}
+			case "LPOP":
+				key:= parsestring[4]
+				if len(parsestring)<=6{
+					if len(list[key])==0{
+						conn.Write([]byte("$-1\r\n"))
+					}else {
+						del:= list[key][0]
+						list[key]=list[key][1:]
+
+						res:=fmt.Sprintf("$%d\r\n%s\r\n",len(del),del)
+						conn.Write([]byte(res))
+					}
+				}else{
+					numofel,_:=strconv.Atoi(parsestring[6])
+					numofel=min(numofel, len(list[key]))
+					if len(list[key])==0{
+						conn.Write([]byte("*0\r\n"))
+					}else {
+						res:=fmt.Sprintf("*%d\r\n",numofel)
+						for i:=0;i<numofel;i++{
+							arr:= list[key][0]
+							list[key]=list[key][1:]
+							res+=fmt.Sprintf("$%d\r\n%s\r\n",len(arr),arr)
+						}
+						conn.Write([]byte(res))
+					}
+				}
 			}
-			
 		}
 }
 
