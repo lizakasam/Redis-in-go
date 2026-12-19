@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,9 +24,86 @@ func handleExpiry(request string, expiry int)int{
 	}
 	return 0;
 }
+func validateID(key string, id string) (string,error) {
+	if id =="*"{
+		ms:=uint64(time.Now().UnixMilli())
+		seq:=uint64(0)
 
+		if len(streams[key]) > 0{
+			lastID:= streams[key][len(streams[key])-1].ID
+			lastParts:= strings.Split(lastID, "-")
+			
+			lastMs, _:=strconv.ParseUint(lastParts[0],10,64)
+			lastSeq, _:= strconv.ParseUint(lastParts[1],10,64)
+
+			if ms<=lastMs{
+				ms=lastMs
+				seq=lastSeq+1
+			}
+		}
+		id = fmt.Sprintf("%d-%d",ms,seq)
+		fmt.Println("Generated ID:", id)
+	}
+    parts := strings.Split(id, "-")
+	
+    if len(parts) != 2 {
+        return "", fmt.Errorf("invalid stream ID")
+    }
+    ms, err := strconv.ParseUint(parts[0], 10, 64)
+    if err != nil {
+        return "",err
+    }
+	seq := uint64(0)
+
+    if parts[1] == "*" {
+        if len(streams[key]) > 0 {
+            lastID := streams[key][len(streams[key])-1].ID
+            lastParts := strings.Split(lastID, "-")
+
+            lastMs, _ := strconv.ParseUint(lastParts[0], 10, 64)
+            lastSeq, _ := strconv.ParseUint(lastParts[1], 10, 64)
+
+            if ms <= lastMs {
+    			ms = lastMs
+    			seq = lastSeq + 1
+			}
+        }
+		if ms == 0 && seq == 0 {
+            seq = 1
+        }
+
+        id = fmt.Sprintf("%d-%d", ms, seq)
+    } else {
+        seq, err = strconv.ParseUint(parts[1], 10, 64)
+        if err != nil {
+            return  "",err
+        }
+    }
+    if ms == 0 && seq == 0 {
+        return "",fmt.Errorf("The ID specified in XADD must be greater than 0-0")
+    }
+    if len(streams[key]) > 0 {
+        lastID := streams[key][len(streams[key])-1].ID
+        lastParts := strings.Split(lastID, "-")
+
+        lastMs, _ := strconv.ParseUint(lastParts[0], 10, 64)
+        lastSeq, _ := strconv.ParseUint(lastParts[1], 10, 64)
+
+        if ms < lastMs || (ms == lastMs && seq <= lastSeq) {
+            return "",fmt.Errorf("The ID specified in XADD is equal or smaller than the target stream top item")
+        }
+    }
+    return id, nil
+}
 var db= make(map[string]string)
 var list= make(map[string][]string)
+var listMutex sync.Mutex
+var streams = make(map[string][]StreamEntry)
+
+type  StreamEntry struct{
+	ID    string
+	Fields map[string]string
+}
 
 func handleConnection(conn net.Conn){
 	buf:=make([]byte,1024)
@@ -158,6 +236,64 @@ func handleConnection(conn net.Conn){
 						conn.Write([]byte(res))
 					}
 				}
+				case "BLPOP":
+    			key := parsestring[4]
+    			timeout, _ := strconv.ParseFloat(parsestring[6],64)
+
+    			start := time.Now()
+    			for {
+        			listMutex.Lock()
+        			if len(list[key]) > 0 {
+            		val := list[key][0]
+            		list[key] = list[key][1:]
+            		listMutex.Unlock()
+            		res := fmt.Sprintf("*2\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",len(key), key,len(val), val,)
+
+            		conn.Write([]byte(res))
+            		break
+        		}
+        		listMutex.Unlock()
+
+        		if timeout > 0 && time.Since(start) >= time.Duration(timeout* float64(time.Second)) {
+            		conn.Write([]byte("*-1\r\n"))
+            		break
+        		}
+        		time.Sleep(10 * time.Millisecond)
+    			}
+			case "TYPE":
+    			key := parsestring[4]
+
+    			if _, ok := db[key]; ok {
+        			conn.Write([]byte("+string\r\n"))
+				} else if _,ok:= streams[key]; ok{
+					conn.Write([]byte("+stream\r\n"))
+    			} else if _, ok := list[key]; ok {
+        			conn.Write([]byte("+list\r\n"))
+    			} else {
+        			conn.Write([]byte("+none\r\n"))
+    			}
+			case "XADD":
+				key:= parsestring[4]
+				id:= parsestring[6]
+				fields:= make(map[string]string)
+
+				id, err:=validateID(key,id)
+				if err!=nil{
+					conn.Write([]byte("-ERR " + err.Error() + "\r\n"))
+        			break
+				}
+				for i:=8;i<len(parsestring);i+=4{
+					field:= parsestring[i]
+					value:= parsestring[i+2]
+					fields[field]=value
+				}
+
+				streams[key]=append(streams[key], StreamEntry{
+					ID:  id,
+					Fields: fields,
+				})
+				res:=fmt.Sprintf("$%d\r\n%s\r\n",len(id),id)
+				conn.Write([]byte(res))
 			}
 		}
 }
