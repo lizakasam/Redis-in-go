@@ -95,10 +95,40 @@ func validateID(key string, id string) (string,error) {
     }
     return id, nil
 }
+
+func parseRangeID(id string, isStart bool) (uint64, uint64, error) {
+	if id == "-" {
+    	return 0, 0, nil
+	}
+	if id == "+" {
+    	return ^uint64(0), ^uint64(0), nil
+	}
+    parts := strings.Split(id, "-")
+
+    ms, err := strconv.ParseUint(parts[0], 10, 64)
+    if err != nil {
+        return 0, 0, err
+    }
+
+    seq := uint64(0)
+
+    if len(parts) == 2 {
+        seq, err = strconv.ParseUint(parts[1], 10, 64)
+        if err != nil {
+            return 0, 0, err
+        }
+    } else if !isStart {
+        seq = ^uint64(0)
+    }
+
+    return ms, seq, nil
+}
+
 var db= make(map[string]string)
 var list= make(map[string][]string)
 var listMutex sync.Mutex
 var streams = make(map[string][]StreamEntry)
+var streamsMutex sync.RWMutex
 
 type  StreamEntry struct{
 	ID    string
@@ -287,12 +317,159 @@ func handleConnection(conn net.Conn){
 					value:= parsestring[i+2]
 					fields[field]=value
 				}
-
+				streamsMutex.Lock()
 				streams[key]=append(streams[key], StreamEntry{
 					ID:  id,
 					Fields: fields,
 				})
+				streamsMutex.Unlock()
 				res:=fmt.Sprintf("$%d\r\n%s\r\n",len(id),id)
+				conn.Write([]byte(res))
+			case "XRANGE":
+    			key := parsestring[4]
+    			startID := parsestring[6]
+    			endID := parsestring[8]
+
+    			startMs, startSeq, err := parseRangeID(startID, true)
+    			if err != nil {
+        			conn.Write([]byte("-ERR invalid start ID\r\n"))
+        			break
+   			 	}
+
+    			endMs, endSeq, err := parseRangeID(endID, false)
+    			if err != nil {
+        			conn.Write([]byte("-ERR invalid end ID\r\n"))
+        			break
+    			}
+		    	entries := streams[key]
+    			result := []StreamEntry{}
+
+    			for i := 0; i < len(entries); i++ {
+        			parts := strings.Split(entries[i].ID, "-")
+
+        			ms, _ := strconv.ParseUint(parts[0], 10, 64)
+        			seq, _ := strconv.ParseUint(parts[1], 10, 64)
+
+        			if (ms > startMs || (ms == startMs && seq >= startSeq)) &&
+           			(ms < endMs || (ms == endMs && seq <= endSeq)) {
+            			result = append(result, entries[i])
+       				}
+    			}
+			    res := fmt.Sprintf("*%d\r\n", len(result))
+    			for i := 0; i < len(result); i++ {
+        			entry := result[i]
+        			res += "*2\r\n"
+        			res += fmt.Sprintf("$%d\r\n%s\r\n", len(entry.ID), entry.ID)
+        			res += fmt.Sprintf("*%d\r\n", len(entry.Fields)*2)
+        			for field, value := range entry.Fields {
+            			res += fmt.Sprintf("$%d\r\n%s\r\n", len(field), field)
+            			res += fmt.Sprintf("$%d\r\n%s\r\n", len(value), value)
+        			}
+    			}
+    			conn.Write([]byte(res))
+			case "XREAD":
+				blockMs := int64(-1)
+    			startIndex := 6
+    			if strings.ToUpper(parsestring[4]) == "BLOCK" {
+        			blockMs, err = strconv.ParseInt(parsestring[6], 10, 64)
+        			if err != nil || blockMs < 0 {
+            			conn.Write([]byte("-ERR timeout is invalid\r\n"))
+            			break
+        			}
+        			startIndex = 10
+    			}
+
+				count := (len(parsestring) - startIndex) / 4
+    			keys := make([]string, count)
+    			ids := make([]string, count)
+
+    			for i := 0; i < count; i++ {
+        		keys[i] = parsestring[startIndex+i*2]
+        		ids[i] = parsestring[startIndex+count*2+i*2]
+    			}
+				startMs := make([]uint64, count)
+				startSeq := make([]uint64, count)
+
+				for i := 0; i < count; i++ {
+
+					if ids[i] == "$" {
+        				streamsMutex.RLock()
+        				entries := streams[keys[i]]
+        				if len(entries) > 0 {
+            			ids[i] = entries[len(entries)-1].ID
+        			} else {
+            				ids[i] = "0-0"
+        				}
+        				streamsMutex.RUnlock()
+    				}
+    				ms, seq, err := parseRangeID(ids[i], true)
+
+    				if err != nil || ids[i] == "-" || ids[i] == "+" {
+        				conn.Write([]byte("-ERR Invalid stream ID specified as stream command argument\r\n"))
+        				return
+    				}
+    				startMs[i] = ms
+    				startSeq[i] = seq
+				}
+				startTime := time.Now()
+				var allResults [][]StreamEntry
+				countResults := 0
+				for {
+    				allResults = make([][]StreamEntry, count)
+
+    				for i := 0; i < count; i++ {
+        				streamsMutex.RLock()
+        				entries := streams[keys[i]]	
+        				for j := 0; j < len(entries); j++ {
+            				parts := strings.Split(entries[j].ID, "-")
+            				ms, _ := strconv.ParseUint(parts[0], 10, 64)
+            				seq, _ := strconv.ParseUint(parts[1], 10, 64)
+
+            				if ms > startMs[i] || (ms == startMs[i] && seq > startSeq[i]) {
+                				allResults[i] = append(allResults[i], entries[j])
+            				}
+        				}
+        				streamsMutex.RUnlock()
+        				if len(allResults[i]) > 0 {
+            				countResults++
+        				}
+    				}
+    				// Entries found
+    				if countResults > 0 {
+        			break
+    				}
+    				// BLOCK not specified
+    				if blockMs == -1 {
+        			conn.Write([]byte("*0\r\n"))
+        			return
+    				}
+    				// Timeout reached
+    				if blockMs > 0 && time.Since(startTime).Milliseconds() >= blockMs {
+        			conn.Write([]byte("*-1\r\n"))
+        			return
+    				}
+    				time.Sleep(10 * time.Millisecond)
+				}
+				res := fmt.Sprintf("*%d\r\n", countResults)
+
+				for i := 0; i < count; i++ {
+    				if len(allResults[i]) == 0 {
+        				continue
+    				}
+    			res += "*2\r\n"
+    			res += fmt.Sprintf("$%d\r\n%s\r\n", len(keys[i]), keys[i])
+    			res += fmt.Sprintf("*%d\r\n", len(allResults[i]))
+    			for j := 0; j < len(allResults[i]); j++ {
+        			entry := allResults[i][j]
+        			res += "*2\r\n"
+    				res += fmt.Sprintf("$%d\r\n%s\r\n", len(entry.ID), entry.ID)
+        			res += fmt.Sprintf("*%d\r\n", len(entry.Fields)*2)
+        		for field, value := range entry.Fields {
+            		res += fmt.Sprintf("$%d\r\n%s\r\n", len(field), field)
+            		res += fmt.Sprintf("$%d\r\n%s\r\n", len(value), value)
+        		}
+    			}
+				}
 				conn.Write([]byte(res))
 			}
 		}
