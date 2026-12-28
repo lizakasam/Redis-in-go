@@ -129,6 +129,7 @@ var list= make(map[string][]string)
 var listMutex sync.Mutex
 var streams = make(map[string][]StreamEntry)
 var streamsMutex sync.RWMutex
+var dbMutex sync.Mutex
 
 type  StreamEntry struct{
 	ID    string
@@ -136,6 +137,9 @@ type  StreamEntry struct{
 }
 
 func handleConnection(conn net.Conn){
+	var transaction bool
+	var transactioncmds [][]string
+
 	buf:=make([]byte,1024)
 	defer conn.Close()
 	for{
@@ -153,6 +157,25 @@ func handleConnection(conn net.Conn){
         	}
 
 			data:= strings.ToUpper(parsestring[2])
+			if transaction{
+				switch data{
+				case"EXEC":
+				//
+				case"DISCARD":
+					transaction=false
+					transactioncmds=[][]string{}
+					conn.Write([]byte("+OK\r\n"))
+					continue
+				case "MULTI":
+        			conn.Write([]byte("-ERR MULTI calls can not be nested\r\n"))
+        			continue
+    			default:
+        			transactioncmds = append(transactioncmds, parsestring)
+        			conn.Write([]byte("+QUEUED\r\n"))
+        			continue
+				}
+			}
+
 
 			switch data {
 			case "ECHO":
@@ -164,7 +187,9 @@ func handleConnection(conn net.Conn){
 				conn.Write([]byte("+PONG\r\n"))
 			case "SET":
 				if len(parsestring)>6{
+					dbMutex.Lock()
 					db[parsestring[4]]=parsestring[6]
+					dbMutex.Unlock()
 				if len(parsestring)>10{
 					go func() {
 					expiry,err:= strconv.Atoi(parsestring[10])
@@ -179,7 +204,9 @@ func handleConnection(conn net.Conn){
 				}
 			case "GET":
 				if len(parsestring)> 4 {
+					dbMutex.Lock()
 					_, exists := db[parsestring[4]]
+					dbMutex.Unlock()
 					if exists{
         			response := fmt.Sprintf("$%d\r\n%s\r\n", len(db[parsestring[4]]), db[parsestring[4]])
         			conn.Write([]byte(response))
@@ -471,6 +498,77 @@ func handleConnection(conn net.Conn){
     			}
 				}
 				conn.Write([]byte(res))
+			case"INCR":
+				val,exists:= db[parsestring[4]]
+				num:=0
+
+				if exists{
+					num,err=strconv.Atoi(val)
+
+					if err!=nil{
+						conn.Write([]byte("-ERR value is not an integer or out of range\r\n"))
+            			break
+					}
+				}
+				num++
+				val=strconv.Itoa(num)
+				db[parsestring[4]]=val
+				res:=fmt.Sprintf(":%d\r\n",num)
+				conn.Write([]byte(res))
+			case "MULTI":
+				transaction=true
+				transactioncmds=[][]string{}
+				conn.Write([]byte("+OK\r\n"))
+			case"EXEC":
+				if !transaction {
+        			conn.Write([]byte("-ERR EXEC without MULTI\r\n"))
+       				break
+    			}
+				transaction=false
+				res := fmt.Sprintf("*%d\r\n", len(transactioncmds))
+				for i:=0;i<len(transactioncmds);i++{
+					command:=transactioncmds[i]
+					cmd:= strings.ToUpper(command[2])
+
+					switch cmd{
+						case"SET":
+							db[command[4]]=command[6]
+							res+="+OK\r\n"
+						case"INCR":
+							val,exists:= db[command[4]]
+							num:=0
+
+							if exists{
+								num,err=strconv.Atoi(val)
+
+							if err!=nil{
+								res+="-ERR value is not an integer or out of range\r\n"
+            					continue
+							}
+							}
+							num++
+							val=strconv.Itoa(num)
+							db[command[4]]=val
+							res+=fmt.Sprintf(":%d\r\n",num)
+						case"GET":
+							val,exists:=db[command[4]]
+							if exists {
+        						res += fmt.Sprintf("$%d\r\n%s\r\n", len(val), val)
+    						} else {
+        						res += "$-1\r\n"
+   							}
+					}
+				}
+				transactioncmds=[][]string{}
+				conn.Write([]byte(res))
+			case "DISCARD":
+    			if !transaction {
+        			conn.Write([]byte("-ERR DISCARD without MULTI\r\n"))
+        			break
+    			}
+    			transaction = false
+    			transactioncmds = [][]string{}
+    			conn.Write([]byte("+OK\r\n"))
 			}
 		}
 }
