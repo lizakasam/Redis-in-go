@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,6 +133,7 @@ var listMutex sync.Mutex
 var streams = make(map[string][]StreamEntry)
 var streamsMutex sync.RWMutex
 var dbMutex sync.Mutex
+var keyExpiry = make(map[string]int64)
 
 type StreamEntry struct {
     ID     string
@@ -211,8 +213,19 @@ func handleConnection(conn net.Conn){
 				}
 			case "GET":
 				if len(parsestring)> 4 {
+					key:= parsestring[4]
 					dbMutex.Lock()
 					_, exists := db[parsestring[4]]
+
+					if exists {
+            			expiry, hasExpiry := keyExpiry[key]
+
+            			if hasExpiry && time.Now().UnixMilli() >= expiry {
+                			delete(db, key)
+                			delete(keyExpiry, key)
+                			exists = false
+            			}
+        			}
 					dbMutex.Unlock()
 					if exists{
         			response := fmt.Sprintf("$%d\r\n%s\r\n", len(db[parsestring[4]]), db[parsestring[4]])
@@ -596,6 +609,21 @@ func handleConnection(conn net.Conn){
 					res:= fmt.Sprintf("*2\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",len(parsestring[6]),parsestring[6],len(val.Value),val.Value)
 					conn.Write([]byte(res))
 				}
+			case "KEYS":
+    			pattern := parsestring[4]
+
+    			if pattern == "*" {
+        			keys := []string{}
+
+        			for key := range db {
+            			keys = append(keys, key)
+        			}
+        			res := fmt.Sprintf("*%d\r\n", len(keys))
+        			for i := 0; i < len(keys); i++ {
+            			res += fmt.Sprintf("$%d\r\n%s\r\n", len(keys[i]), keys[i])
+        			}
+        			conn.Write([]byte(res))
+    			}
 		} 
 	}
 }
@@ -606,6 +634,16 @@ func main() {
 	flag.Parse()
 	kvs["dir"]= &ValueExpiration{Value: *dir}
 	kvs["dbfilename"]=&ValueExpiration{Value: *dbFile}
+
+	rdbPath := filepath.Join(*dir, *dbFile)
+
+    err := loadRDB(rdbPath)
+    if err != nil {
+		if !os.IsNotExist(err){
+        fmt.Println("Error loading RDB:", err)
+        return
+		}
+    }
 
 	l, err := net.Listen("tcp", "0.0.0.0:6379")
 	if err != nil {
