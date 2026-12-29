@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"net"
@@ -11,6 +12,28 @@ import (
 	"sync"
 	"time"
 )
+
+var db= make(map[string]string)
+var list= make(map[string][]string)
+var listMutex sync.Mutex
+var streams = make(map[string][]StreamEntry)
+var streamsMutex sync.RWMutex
+var dbMutex sync.Mutex
+var keyExpiry = make(map[string]int64)
+var defaultNoPass = true
+var defaultPasswords []string
+
+type StreamEntry struct {
+    ID     string
+    Fields map[string]string
+}
+
+type ValueExpiration struct {
+    Value string
+}
+
+var kvs = make(map[string]*ValueExpiration)
+
 func handleParser(request string)[]string {
 	data:= strings.Split(request, "\r\n")
 	return data
@@ -127,28 +150,10 @@ func parseRangeID(id string, isStart bool) (uint64, uint64, error) {
     return ms, seq, nil
 }
 
-var db= make(map[string]string)
-var list= make(map[string][]string)
-var listMutex sync.Mutex
-var streams = make(map[string][]StreamEntry)
-var streamsMutex sync.RWMutex
-var dbMutex sync.Mutex
-var keyExpiry = make(map[string]int64)
-
-type StreamEntry struct {
-    ID     string
-    Fields map[string]string
-}
-
-type ValueExpiration struct {
-    Value string
-}
-
-var kvs = make(map[string]*ValueExpiration)
-
 func handleConnection(conn net.Conn){
 	var transaction bool
 	var transactioncmds [][]string
+	isAuthenticated := defaultNoPass
 
 	buf:=make([]byte,1024)
 		defer conn.Close()
@@ -167,6 +172,10 @@ func handleConnection(conn net.Conn){
 
 			data:= strings.ToUpper(parsestring[2])
 
+			if !isAuthenticated && data != "AUTH" {
+    			conn.Write([]byte("-NOAUTH Authentication required.\r\n"))
+    			continue
+			}
 			if transaction{
 				switch data{
 				case"EXEC":
@@ -624,8 +633,75 @@ func handleConnection(conn net.Conn){
         			}
         			conn.Write([]byte(res))
     			}
-		} 
-	}
+			case "ACL":
+    			if strings.ToUpper(parsestring[4]) == "WHOAMI" {
+        			response := "$7\r\ndefault\r\n"
+       				conn.Write([]byte(response))
+				}else if strings.ToUpper(parsestring[4]) == "GETUSER" {
+    				username := parsestring[6]
+
+    				if username == "default" {
+        				response := "*4\r\n"
+        				response += "$5\r\nflags\r\n"
+
+        			if defaultNoPass {
+            			response += "*1\r\n$6\r\nnopass\r\n"
+        			} else {
+            			response += "*0\r\n"
+        			}
+
+        			response += "$9\r\npasswords\r\n"
+        			response += fmt.Sprintf("*%d\r\n", len(defaultPasswords))
+
+        			for i := 0; i < len(defaultPasswords); i++ {
+            			response += fmt.Sprintf("$%d\r\n%s\r\n",
+                		len(defaultPasswords[i]), defaultPasswords[i])
+        			}
+        			conn.Write([]byte(response))
+    				}
+    			} else if strings.ToUpper(parsestring[4])== "SETUSER"{
+					username := parsestring[6]
+    				rule := parsestring[8]
+
+    				if username == "default" && strings.HasPrefix(rule, ">") {
+        				password := rule[1:]
+        				hash := sha256.Sum256([]byte(password))
+        				hashedPassword := fmt.Sprintf("%x", hash[:])
+        				defaultPasswords = append(defaultPasswords, hashedPassword)
+        				defaultNoPass = false
+
+        				conn.Write([]byte("+OK\r\n"))
+					}
+				}
+			case "AUTH":
+    			username := parsestring[4]
+    			password := parsestring[6]
+
+    			if username != "default" {
+        			conn.Write([]byte("-WRONGPASS invalid username-password pair or user is disabled.\r\n"))
+        			break
+    			}
+
+    			hash := sha256.Sum256([]byte(password))
+    			hashedPassword := fmt.Sprintf("%x", hash[:])
+
+    			found := false
+
+    			for i := 0; i < len(defaultPasswords); i++ {
+        			if defaultPasswords[i] == hashedPassword {
+            			found = true
+            			break
+        			}
+    			}
+
+    			if found {
+					isAuthenticated=true 
+        			conn.Write([]byte("+OK\r\n"))
+    			} else {
+        			conn.Write([]byte("-WRONGPASS invalid username-password pair or user is disabled.\r\n"))
+    			} 
+			}
+		}
 }
 func main() {
 	fmt.Println("Logs from your program will appear here!")
