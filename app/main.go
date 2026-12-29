@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"net"
 	"os"
@@ -9,11 +10,11 @@ import (
 	"sync"
 	"time"
 )
-
 func handleParser(request string)[]string {
 	data:= strings.Split(request, "\r\n")
 	return data
 }
+
 func handleExpiry(request string, expiry int)int{
 	request=strings.ToUpper(request)
 	switch request{
@@ -24,6 +25,7 @@ func handleExpiry(request string, expiry int)int{
 	}
 	return 0;
 }
+
 func validateID(key string, id string) (string,error) {
 	if id =="*"{
 		ms:=uint64(time.Now().UnixMilli())
@@ -131,24 +133,29 @@ var streams = make(map[string][]StreamEntry)
 var streamsMutex sync.RWMutex
 var dbMutex sync.Mutex
 
-type  StreamEntry struct{
-	ID    string
-	Fields map[string]string
+type StreamEntry struct {
+    ID     string
+    Fields map[string]string
 }
+
+type ValueExpiration struct {
+    Value string
+}
+
+var kvs = make(map[string]*ValueExpiration)
 
 func handleConnection(conn net.Conn){
 	var transaction bool
 	var transactioncmds [][]string
 
 	buf:=make([]byte,1024)
-	defer conn.Close()
-	for{
-		n,err:= conn.Read(buf)
-		if err!=nil{
-			fmt.Println("redis-cli error:",err.Error())
-			break
-		}
-		msg:= string(buf[:n])
+		defer conn.Close()
+		for{
+			n,err:= conn.Read(buf)
+			if err!=nil{
+				break
+			}
+			msg:= string(buf[:n])
 			fmt.Printf("received: %q\n", msg)
 
 			parsestring := handleParser(msg)
@@ -157,6 +164,7 @@ func handleConnection(conn net.Conn){
         	}
 
 			data:= strings.ToUpper(parsestring[2])
+
 			if transaction{
 				switch data{
 				case"EXEC":
@@ -175,7 +183,6 @@ func handleConnection(conn net.Conn){
         			continue
 				}
 			}
-
 
 			switch data {
 			case "ECHO":
@@ -231,7 +238,6 @@ func handleConnection(conn net.Conn){
 					stop,_ := strconv.Atoi(parsestring[8])
 
 					arr:=list[key]
-					
 					if start<0{
 						start= len(arr)+start
 					}
@@ -266,6 +272,11 @@ func handleConnection(conn net.Conn){
 					res:= fmt.Sprintf(":%d\r\n",s)
 					conn.Write([]byte(res))
 				}
+			case "LLEN":
+				key:= parsestring[4]
+				s:=len(list[key])
+				res:= fmt.Sprintf(":%d\r\n",s)
+				conn.Write([]byte(res))
 			case "LPOP":
 				key:= parsestring[4]
 				if len(parsestring)<=6{
@@ -293,7 +304,7 @@ func handleConnection(conn net.Conn){
 						conn.Write([]byte(res))
 					}
 				}
-				case "BLPOP":
+			case "BLPOP":
     			key := parsestring[4]
     			timeout, _ := strconv.ParseFloat(parsestring[6],64)
 
@@ -309,6 +320,7 @@ func handleConnection(conn net.Conn){
             		conn.Write([]byte(res))
             		break
         		}
+
         		listMutex.Unlock()
 
         		if timeout > 0 && time.Since(start) >= time.Duration(timeout* float64(time.Second)) {
@@ -322,36 +334,40 @@ func handleConnection(conn net.Conn){
 
     			if _, ok := db[key]; ok {
         			conn.Write([]byte("+string\r\n"))
-				} else if _,ok:= streams[key]; ok{
+				}else if _, ok:=streams[key]; ok{
 					conn.Write([]byte("+stream\r\n"))
     			} else if _, ok := list[key]; ok {
         			conn.Write([]byte("+list\r\n"))
     			} else {
         			conn.Write([]byte("+none\r\n"))
     			}
-			case "XADD":
+			case"XADD":
 				key:= parsestring[4]
 				id:= parsestring[6]
-				fields:= make(map[string]string)
+				fields := make(map[string]string)
 
-				id, err:=validateID(key,id)
+				id, err:= validateID(key,id)
+
 				if err!=nil{
-					conn.Write([]byte("-ERR " + err.Error() + "\r\n"))
-        			break
+					conn.Write([]byte("-ERR "+ err.Error()+"\r\n"))
+					break
 				}
-				for i:=8;i<len(parsestring);i+=4{
-					field:= parsestring[i]
-					value:= parsestring[i+2]
-					fields[field]=value
-				}
+    			for i := 8; i < len(parsestring)-1; i += 4 {
+        			field := parsestring[i]
+        			value := parsestring[i+2]
+        			fields[field] = value
+    			}
 				streamsMutex.Lock()
-				streams[key]=append(streams[key], StreamEntry{
-					ID:  id,
-					Fields: fields,
-				})
+
+    			streams[key] = append(streams[key], StreamEntry{
+        			ID:     id,
+        			Fields: fields,
+    			})
+
 				streamsMutex.Unlock()
-				res:=fmt.Sprintf("$%d\r\n%s\r\n",len(id),id)
-				conn.Write([]byte(res))
+
+    			res := fmt.Sprintf("$%d\r\n%s\r\n", len(id), id)
+    			conn.Write([]byte(res))
 			case "XRANGE":
     			key := parsestring[4]
     			startID := parsestring[6]
@@ -569,25 +585,39 @@ func handleConnection(conn net.Conn){
     			transaction = false
     			transactioncmds = [][]string{}
     			conn.Write([]byte("+OK\r\n"))
-			}
-		}
-}
-
-func main(){
-	fmt.Println("Logs")
-	l,err:= net.Listen("tcp","0.0.0.0:6379")
-
-	if err!=nil{
-		fmt.Println("Failed to bind to port")
-		os.Exit(1)
+			case "CONFIG": 
+				subcmd:= strings.ToUpper(parsestring[4])
+				if subcmd=="GET"{
+					val,exists:=kvs[parsestring[6]]
+					if !exists {
+            			conn.Write([]byte("*0\r\n"))
+            			break
+        			}
+					res:= fmt.Sprintf("*2\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",len(parsestring[6]),parsestring[6],len(val.Value),val.Value)
+					conn.Write([]byte(res))
+				}
+		} 
 	}
-	defer l.Close()
+}
+func main() {
+	fmt.Println("Logs from your program will appear here!")
+	dir:=flag.String("dir","","Path to RDB file directory.")
+	dbFile:= flag.String("dbfilename","","Name of the RDB file.")
+	flag.Parse()
+	kvs["dir"]= &ValueExpiration{Value: *dir}
+	kvs["dbfilename"]=&ValueExpiration{Value: *dbFile}
 
+	l, err := net.Listen("tcp", "0.0.0.0:6379")
+	if err != nil {
+		fmt.Println("Failed to bind to port 6379")
+	 	os.Exit(1)
+	}
+	defer l. Close()
 	for{
 		conn, err := l.Accept()
-		if err!= nil{
-			fmt.Println("Error in accepting connection", err.Error())
-			continue
+		if err != nil {
+			fmt.Println("Error accepting connection: ", err.Error())
+	 		continue
 		}
 		go handleConnection(conn)
 	}
