@@ -22,6 +22,7 @@ var dbMutex sync.Mutex
 var keyExpiry = make(map[string]int64)
 var defaultNoPass = true
 var defaultPasswords []string
+var keyVersions = make(map[string]int)
 
 type StreamEntry struct {
     ID     string
@@ -154,6 +155,7 @@ func handleConnection(conn net.Conn){
 	var transaction bool
 	var transactioncmds [][]string
 	isAuthenticated := defaultNoPass
+	watchedKeys := make(map[string]int)
 
 	buf:=make([]byte,1024)
 		defer conn.Close()
@@ -172,6 +174,11 @@ func handleConnection(conn net.Conn){
 
 			data:= strings.ToUpper(parsestring[2])
 
+			if transaction && data == "WATCH" {
+    			conn.Write([]byte("-ERR WATCH inside MULTI is not allowed\r\n"))
+    			continue
+			}
+
 			if !isAuthenticated && data != "AUTH" {
     			conn.Write([]byte("-NOAUTH Authentication required.\r\n"))
     			continue
@@ -183,6 +190,7 @@ func handleConnection(conn net.Conn){
 				case"DISCARD":
 					transaction=false
 					transactioncmds=[][]string{}
+					watchedKeys = make(map[string]int)
 					conn.Write([]byte("+OK\r\n"))
 					continue
 				case "MULTI":
@@ -207,6 +215,7 @@ func handleConnection(conn net.Conn){
 				if len(parsestring)>6{
 					dbMutex.Lock()
 					db[parsestring[4]]=parsestring[6]
+					keyVersions[parsestring[4]]++
 					dbMutex.Unlock()
 				if len(parsestring)>10{
 					go func() {
@@ -551,6 +560,7 @@ func handleConnection(conn net.Conn){
 				num++
 				val=strconv.Itoa(num)
 				db[parsestring[4]]=val
+				keyVersions[parsestring[4]]++
 				res:=fmt.Sprintf(":%d\r\n",num)
 				conn.Write([]byte(res))
 			case "MULTI":
@@ -562,6 +572,27 @@ func handleConnection(conn net.Conn){
         			conn.Write([]byte("-ERR EXEC without MULTI\r\n"))
        				break
     			}
+				changed := false
+    			dbMutex.Lock()
+
+    			for key, oldVersion := range watchedKeys {
+        			if keyVersions[key] != oldVersion {
+            		changed = true
+            		break
+        			}
+    			}
+
+    			dbMutex.Unlock()
+
+			    if changed {
+        			transaction = false
+        			transactioncmds = [][]string{}
+        			watchedKeys = make(map[string]int)
+
+        			conn.Write([]byte("*-1\r\n"))
+        			break
+    			}
+
 				transaction=false
 				res := fmt.Sprintf("*%d\r\n", len(transactioncmds))
 				for i:=0;i<len(transactioncmds);i++{
@@ -571,6 +602,7 @@ func handleConnection(conn net.Conn){
 					switch cmd{
 						case"SET":
 							db[command[4]]=command[6]
+							keyVersions[command[4]]++
 							res+="+OK\r\n"
 						case"INCR":
 							val,exists:= db[command[4]]
@@ -587,6 +619,7 @@ func handleConnection(conn net.Conn){
 							num++
 							val=strconv.Itoa(num)
 							db[command[4]]=val
+							keyVersions[command[4]]++
 							res+=fmt.Sprintf(":%d\r\n",num)
 						case"GET":
 							val,exists:=db[command[4]]
@@ -598,6 +631,7 @@ func handleConnection(conn net.Conn){
 					}
 				}
 				transactioncmds=[][]string{}
+				watchedKeys = make(map[string]int)
 				conn.Write([]byte(res))
 			case "DISCARD":
     			if !transaction {
@@ -606,6 +640,7 @@ func handleConnection(conn net.Conn){
     			}
     			transaction = false
     			transactioncmds = [][]string{}
+				watchedKeys = make(map[string]int)
     			conn.Write([]byte("+OK\r\n"))
 			case "CONFIG": 
 				subcmd:= strings.ToUpper(parsestring[4])
@@ -699,7 +734,23 @@ func handleConnection(conn net.Conn){
         			conn.Write([]byte("+OK\r\n"))
     			} else {
         			conn.Write([]byte("-WRONGPASS invalid username-password pair or user is disabled.\r\n"))
-    			} 
+    			}
+			case "WATCH":
+				if transaction {
+        			conn.Write([]byte("-ERR WATCH inside MULTI is not allowed\r\n"))
+    			} else {
+					dbMutex.Lock()
+        			for i := 4; i < len(parsestring); i += 2 {
+            			key := parsestring[i]
+            			watchedKeys[key] = keyVersions[key]
+        			}
+        			dbMutex.Unlock()
+
+    				conn.Write([]byte("+OK\r\n"))
+				}
+			case "UNWATCH":
+    			watchedKeys = make(map[string]int)
+    			conn.Write([]byte("+OK\r\n")) 
 			}
 		}
 }
